@@ -187,9 +187,12 @@ final class InstallerActiveInstanceCoordinator {
     instanceLease = nil
   }
 
+  /// Restores minimized standard windows on Dock reopen regardless of AppKit's
+  /// `hasVisibleWindows` flag, which AppKit reports as `true` even when every
+  /// window is miniaturized in the Dock.
   @discardableResult
-  func handleReopen(hasVisibleWindows: Bool) -> Bool {
-    if instanceLease != nil, !hasVisibleWindows {
+  func handleReopen(hasVisibleWindows _: Bool) -> Bool {
+    if instanceLease != nil {
       windowRestorer.restoreMinimizedWindowsIfNeeded()
     }
     return true

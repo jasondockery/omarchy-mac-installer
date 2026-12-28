@@ -749,12 +749,26 @@
       )
       coordinator.start(using: primaryHandler)
 
+      // AppKit passes hasVisibleWindows == true even when all windows are
+      // minimized to the Dock, so reopen must still deminiaturize the window.
       XCTAssertTrue(coordinator.handleReopen(hasVisibleWindows: true))
-      XCTAssertTrue(mainWindow.isMiniaturized)
+      XCTAssertFalse(mainWindow.isMiniaturized)
+      XCTAssertTrue(mainWindow.isVisible)
+      XCTAssertEqual(events, ["main:deminiaturize", "main:makeKeyAndOrderFront"])
+
+      // Once a standard window is visible and unminimized, reopen is a no-op.
+      events.removeAll()
+      XCTAssertTrue(coordinator.handleReopen(hasVisibleWindows: true))
+      XCTAssertFalse(mainWindow.isMiniaturized)
+      XCTAssertTrue(mainWindow.isVisible)
       XCTAssertTrue(events.isEmpty)
+
+      mainWindow.isVisible = false
+      mainWindow.isMiniaturized = true
 
       XCTAssertTrue(coordinator.handleReopen(hasVisibleWindows: false))
       XCTAssertFalse(mainWindow.isMiniaturized)
+      XCTAssertTrue(mainWindow.isVisible)
       XCTAssertEqual(events, ["main:deminiaturize", "main:makeKeyAndOrderFront"])
 
       events.removeAll()
