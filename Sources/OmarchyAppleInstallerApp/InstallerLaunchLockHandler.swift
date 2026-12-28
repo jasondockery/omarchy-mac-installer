@@ -41,6 +41,17 @@ struct InstallerLaunchAlert: Equatable, Sendable {
 /// or presents a clear modal alert before terminating.
 @MainActor
 struct InstallerLaunchLockHandler {
+  static let revealRunningInstanceNotification = Notification.Name(
+    "\(InstallerProductIdentity.appIdentifier).revealRunningInstance"
+  )
+
+  nonisolated static func revealNotificationObject(
+    uid: uid_t = Darwin.getuid(),
+    pid: pid_t
+  ) -> String {
+    "\(uid):\(pid)"
+  }
+
   struct CurrentProcess: Equatable, Sendable {
     let pid: pid_t
     let executablePath: String?
@@ -290,24 +301,48 @@ struct InstallerLaunchLockHandler {
     )
   }
 
-  private static func liveActivateHolder(
+  static func activateRunningHolder(
     _ holder: InstallerRunningInstance,
-    currentPID: pid_t
+    currentPID: pid_t,
+    uid: uid_t = Darwin.getuid(),
+    activateApplication: (pid_t) -> Bool,
+    postRevealNotification: (Notification.Name, String) -> Void
   ) -> Bool {
     guard holder.pid > 0, holder.pid != currentPID, holder.isRegularApp else {
       return false
     }
-    guard let application = NSRunningApplication(processIdentifier: holder.pid),
-      !application.isTerminated,
-      application.activationPolicy == .regular
-    else {
+    guard activateApplication(holder.pid) else {
       return false
     }
-    if application.isHidden {
-      _ = application.unhide()
-    }
-    NSApplication.shared.yieldActivation(to: application)
-    return application.activate(options: [.activateAllWindows])
+    postRevealNotification(
+      revealRunningInstanceNotification,
+      revealNotificationObject(uid: uid, pid: holder.pid)
+    )
+    return true
+  }
+
+  private static func liveActivateHolder(
+    _ holder: InstallerRunningInstance,
+    currentPID: pid_t
+  ) -> Bool {
+    activateRunningHolder(
+      holder,
+      currentPID: currentPID,
+      activateApplication: { pid in
+        guard let application = NSRunningApplication(processIdentifier: pid),
+          !application.isTerminated,
+          application.activationPolicy == .regular
+        else {
+          return false
+        }
+        if application.isHidden {
+          _ = application.unhide()
+        }
+        NSApplication.shared.yieldActivation(to: application)
+        return application.activate(options: [.activateAllWindows])
+      },
+      postRevealNotification: InstallerRevealNotificationCenter.live().post
+    )
   }
 
   private static func livePresentAlert(_ alertSpec: InstallerLaunchAlert) {

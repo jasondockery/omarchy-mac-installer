@@ -16,7 +16,7 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
     return .terminateNow
   }
 
-  private var instanceLease: InstallerAppInstanceLease?
+  private let instanceCoordinator = InstallerActiveInstanceCoordinator()
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     #if !DEBUG
@@ -26,12 +26,20 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
         return
       }
     #endif
-    instanceLease = InstallerLaunchLockHandler.live().acquireOrHandleFailure()
+    instanceCoordinator.start()
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    instanceLease?.release()
-    instanceLease = nil
+    instanceCoordinator.release()
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    instanceCoordinator.handleReopen(hasVisibleWindows: flag)
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    instanceCoordinator.handleDidBecomeActive()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
