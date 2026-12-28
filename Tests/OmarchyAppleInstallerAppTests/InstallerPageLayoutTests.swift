@@ -267,6 +267,183 @@
         PlainLanguage.recoveryAccountStartedNote)
     }
 
+    func testPostStartRemovalNoteReflectsWhetherAnyDiskCheckpointCompleted() async throws {
+      let auth = try MachineOwnerAuthorization(
+        username: "testuser",
+        password: Data("secret".utf8)
+      )
+      let journalPrefix = [
+        #"{"payload":{"device_identifier":"apple,j314s","support":"supported"},"schema_version":1,"sequence":1,"type":"inspection"}"#,
+        #"{"payload":{"candidates":[{"kind":"resize","length_bytes":994662584320,"minimum_container_bytes":201113731072,"minimum_install_bytes":76562825216,"offset_bytes":524312576,"source_identifier":"disk0s2"}],"layout_digest":"sha256:45772bb3571562eea859a31406a494f4e1dcfc85928097af5e78e880ce94f7f0","system_store_identifier":"disk0"},"schema_version":1,"sequence":2,"type":"inventory"}"#,
+        #"{"payload":{"candidate_kind":"resize","device_identifier":"apple,j314s","engine_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","engine_version":"simulation","layout_digest":"sha256:45772bb3571562eea859a31406a494f4e1dcfc85928097af5e78e880ce94f7f0","length_bytes":137438953472,"metadata_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","offset_bytes":857747943424,"payload_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","plan_digest":"5aa8b12b40e4ad60d9ca4156f3a946bcf1f8e5f491185f40cff4f43b8d29272a","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"],"source_identifier":"disk0s2","store_identifier":"disk0"},"schema_version":1,"sequence":3,"type":"plan"}"#,
+        #"{"payload":{"name":"apfs_preparation_started","plan_digest":"5aa8b12b40e4ad60d9ca4156f3a946bcf1f8e5f491185f40cff4f43b8d29272a"},"schema_version":1,"sequence":4,"type":"event"}"#,
+      ]
+      let preparedCheckpoint =
+        #"{"payload":{"evidence_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","identifier":"apfs-target-prepared","phase":"apfs_preparation","plan_digest":"5aa8b12b40e4ad60d9ca4156f3a946bcf1f8e5f491185f40cff4f43b8d29272a"},"schema_version":1,"sequence":5,"type":"checkpoint"}"#
+
+      // 1. Failure during APFS shrink (4-line journal, no completed checkpoint) does not claim
+      //    retrying without Remove Omarchy won't work.
+      let shrinkFailEnv = MockPostStartFailureEnvironment(
+        journalData: Data((journalPrefix.joined(separator: "\n") + "\n").utf8),
+        error: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: false,
+            summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+          )
+        )
+      )
+      let shrinkSession = InstallerSession(environment: shrinkFailEnv)
+      await shrinkSession.inspect()
+      await shrinkSession.continueToPlan()
+      shrinkSession.continueToPlanReview()
+      shrinkSession.setAcknowledged(true)
+      shrinkSession.approve()
+      shrinkSession.presentInstallCredentials()
+      await shrinkSession.submit(auth)
+
+      XCTAssertTrue(shrinkSession.hasExecutionStarted)
+      XCTAssertEqual(shrinkSession.journal.decodedLineCount, 4)
+      XCTAssertFalse(shrinkSession.journal.degraded)
+      XCTAssertTrue(shrinkSession.journal.checkpoints.isEmpty)
+      let uncommittedNote = try XCTUnwrap(
+        OnePageInstallerView.postStartRemovalNote(for: shrinkSession)
+      )
+      XCTAssertTrue(uncommittedNote.contains("reopening the installer"))
+      XCTAssertTrue(uncommittedNote.contains("Installation → Remove Omarchy…"))
+      XCTAssertFalse(uncommittedNote.contains("won’t work"))
+
+      // 2. Failure after a completed disk checkpoint (5-line journal) keeps the Remove Omarchy
+      //    requirement.
+      let postCheckpointEnv = MockPostStartFailureEnvironment(
+        journalData: Data(
+          ((journalPrefix + [preparedCheckpoint]).joined(separator: "\n") + "\n").utf8),
+        error: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: false,
+            summary: "stub failed"
+          )
+        )
+      )
+      let checkpointSession = InstallerSession(environment: postCheckpointEnv)
+      await checkpointSession.inspect()
+      await checkpointSession.continueToPlan()
+      checkpointSession.continueToPlanReview()
+      checkpointSession.setAcknowledged(true)
+      checkpointSession.approve()
+      checkpointSession.presentInstallCredentials()
+      await checkpointSession.submit(auth)
+
+      XCTAssertTrue(checkpointSession.hasExecutionStarted)
+      XCTAssertFalse(checkpointSession.journal.checkpoints.isEmpty)
+      let committedNote = try XCTUnwrap(
+        OnePageInstallerView.postStartRemovalNote(for: checkpointSession)
+      )
+      XCTAssertTrue(committedNote.contains("Retrying without removing it won’t work."))
+
+      // 3. Empty advisory journal stream (decodedLineCount == 0, not degraded) must fail closed
+      //    to the standard post-start removal note even for apfsResizeBlocked.
+      let emptyStreamEnv = MockPostStartFailureEnvironment(
+        journalData: Data(),
+        error: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: false,
+            summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+          )
+        )
+      )
+      let emptyStreamSession = InstallerSession(environment: emptyStreamEnv)
+      await emptyStreamSession.inspect()
+      await emptyStreamSession.continueToPlan()
+      emptyStreamSession.continueToPlanReview()
+      emptyStreamSession.setAcknowledged(true)
+      emptyStreamSession.approve()
+      emptyStreamSession.presentInstallCredentials()
+      await emptyStreamSession.submit(auth)
+
+      XCTAssertTrue(emptyStreamSession.hasExecutionStarted)
+      XCTAssertEqual(emptyStreamSession.journal.decodedLineCount, 0)
+      XCTAssertFalse(emptyStreamSession.journal.degraded)
+      XCTAssertTrue(emptyStreamSession.journal.checkpoints.isEmpty)
+      let emptyStreamNote = try XCTUnwrap(
+        OnePageInstallerView.postStartRemovalNote(for: emptyStreamSession)
+      )
+      XCTAssertTrue(emptyStreamNote.contains("Retrying without removing it won’t work."))
+      XCTAssertFalse(emptyStreamNote.contains("reopening the installer"))
+
+      // 4. Truncated advisory journal prefix (< 3 decoded lines, before plan) must fail closed
+      //    to the standard post-start removal note.
+      let partialPrefixEnv = MockPostStartFailureEnvironment(
+        journalData: Data((journalPrefix.prefix(2).joined(separator: "\n") + "\n").utf8),
+        error: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: false,
+            summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+          )
+        )
+      )
+      let partialPrefixSession = InstallerSession(environment: partialPrefixEnv)
+      await partialPrefixSession.inspect()
+      await partialPrefixSession.continueToPlan()
+      partialPrefixSession.continueToPlanReview()
+      partialPrefixSession.setAcknowledged(true)
+      partialPrefixSession.approve()
+      partialPrefixSession.presentInstallCredentials()
+      await partialPrefixSession.submit(auth)
+
+      XCTAssertTrue(partialPrefixSession.hasExecutionStarted)
+      XCTAssertEqual(partialPrefixSession.journal.decodedLineCount, 2)
+      XCTAssertFalse(partialPrefixSession.journal.degraded)
+      XCTAssertTrue(partialPrefixSession.journal.checkpoints.isEmpty)
+      let partialPrefixNote = try XCTUnwrap(
+        OnePageInstallerView.postStartRemovalNote(for: partialPrefixSession)
+      )
+      XCTAssertTrue(partialPrefixNote.contains("Retrying without removing it won’t work."))
+      XCTAssertFalse(partialPrefixNote.contains("reopening the installer"))
+
+      // 5. Degraded advisory journal (even after 4 valid pre-checkpoint lines) must fail closed
+      //    to the standard post-start removal note for apfsResizeBlocked.
+      let degradedEnv = MockPostStartFailureEnvironment(
+        journalChunks: [
+          Data((journalPrefix.joined(separator: "\n") + "\n").utf8),
+          Data("{\"type\":\"checkpoint\"".utf8),
+        ],
+        error: EngineXPCSubmissionError.engineFailed(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: false,
+            summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+          )
+        )
+      )
+      let degradedSession = InstallerSession(environment: degradedEnv)
+      await degradedSession.inspect()
+      await degradedSession.continueToPlan()
+      degradedSession.continueToPlanReview()
+      degradedSession.setAcknowledged(true)
+      degradedSession.approve()
+      degradedSession.presentInstallCredentials()
+      await degradedSession.submit(auth)
+
+      XCTAssertTrue(degradedSession.hasExecutionStarted)
+      XCTAssertEqual(degradedSession.journal.decodedLineCount, 4)
+      XCTAssertTrue(degradedSession.journal.degraded)
+      XCTAssertTrue(degradedSession.journal.checkpoints.isEmpty)
+      let degradedNote = try XCTUnwrap(
+        OnePageInstallerView.postStartRemovalNote(for: degradedSession)
+      )
+      XCTAssertTrue(degradedNote.contains("Retrying without removing it won’t work."))
+      XCTAssertFalse(degradedNote.contains("reopening the installer"))
+    }
+
     private func hostLayout(
       contentAlignment: Alignment,
       rowCount: Int
@@ -647,6 +824,77 @@
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay {
       fatalError("execute should not be called for an existing installation")
+    }
+    func prefetchPayload(
+      progress: @escaping @Sendable (PayloadPrefetchState) -> Void
+    ) async throws {}
+    func waitUntilPayloadVerified() async throws {}
+    func cancelPayloadPrefetch() {}
+    func restartPayloadPrefetch() {}
+    func channelAvailability() async -> [ReleaseChannel: ReleaseChannelAvailability] { [:] }
+  }
+
+  private final class MockPostStartFailureEnvironment: InstallerEnvironment, @unchecked Sendable {
+    private let journalChunks: [Data]
+    private let error: any Error
+    private var approved = false
+
+    init(journalData: Data, error: any Error) {
+      self.journalChunks = [journalData]
+      self.error = error
+    }
+
+    init(journalChunks: [Data], error: any Error) {
+      self.journalChunks = journalChunks
+      self.error = error
+    }
+
+    var installationBlocked: Bool { false }
+    var engineSupported: Bool { true }
+    var hasApprovedPlan: Bool { approved }
+    var helperStatus: HelperDisplay { HelperDisplay(status: .current, canInstall: true) }
+    var payloadPrefetchState: PayloadPrefetchState { .verified }
+
+    func inspect() async throws -> HostDisplay {
+      HostDisplay(chipAndSpace: "Apple M4 · 300 GB free", supported: true)
+    }
+
+    func preparePlan(
+      omarchyBytes: UInt64?,
+      progress: @escaping @Sendable (AssetProgressUpdate) -> Void
+    ) async throws -> PlanPreparationDisplay {
+      .plan(
+        PlanDisplay(
+          diskTotalBytes: 500_000_000_000,
+          omarchyBytes: omarchyBytes ?? 250_000_000_000,
+          bindingDigest: "binding-1",
+          macOSFreeBeforeAllocationBytes: 300_000_000_000,
+          recommendedOmarchyBytes: 250_000_000_000
+        )
+      )
+    }
+
+    func approve() throws { approved = true }
+    func discardApproval() { approved = false }
+    func refreshHelperStatus() -> HelperDisplay {
+      HelperDisplay(status: .current, canInstall: true)
+    }
+    func probeHelperStatus() async -> HelperDisplay {
+      HelperDisplay(status: .current, canInstall: true)
+    }
+    func ensureHelper(
+      _ authorization: MachineOwnerAuthorization, reenablingSwitchedOff: Bool
+    ) async throws {}
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journal: @escaping @Sendable (Data) -> Void
+    ) async throws -> CompletionDisplay {
+      for chunk in journalChunks {
+        journal(chunk)
+      }
+      throw error
     }
     func prefetchPayload(
       progress: @escaping @Sendable (PayloadPrefetchState) -> Void

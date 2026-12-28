@@ -283,6 +283,54 @@
       XCTAssertFalse(fwDisplay.remedy?.contains("to start over") ?? false)
     }
 
+    func testAPFSResizeBlockedExplainsUnmovableDataAndSuggestsSmallerSize() throws {
+      let notice = EngineFailureNotice(
+        reason: .apfsResizeBlocked,
+        exitStatus: 1,
+        diskUnchanged: false,
+        summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
+      )
+      let display = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
+      XCTAssertEqual(display.headline, "macOS couldn’t shrink its disk to that size")
+      XCTAssertTrue(display.plainDetail.contains("-69606"))
+      XCTAssertTrue(display.plainDetail.contains("couldn’t move"))
+      XCTAssertFalse(display.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(
+        display.plainDetail.contains("couldn’t confirm whether disk changes started"))
+      let remedy = try XCTUnwrap(display.remedy)
+      XCTAssertTrue(remedy.contains("smaller size for Omarchy"))
+      XCTAssertTrue(remedy.contains("snapshots"))
+      XCTAssertTrue(remedy.contains("Installation → Remove Omarchy…"))
+      XCTAssertFalse(display.replanAvailable)
+
+      let unchangedDisplay = PlainLanguage.engineFailure(
+        EngineFailureNotice(
+          reason: .apfsResizeBlocked,
+          exitStatus: 1,
+          diskUnchanged: true,
+          summary: notice.summary
+        ),
+        technicalDetail: "detail"
+      )
+      XCTAssertTrue(unchangedDisplay.plainDetail.contains("No disk changes were made."))
+      XCTAssertTrue(try XCTUnwrap(unchangedDisplay.remedy).contains("smaller size for Omarchy"))
+
+      let typedPayload = TypedHelperErrorPayload(
+        category: .engineFailed,
+        code: "engine_failed",
+        diskUnchanged: false,
+        exitStatus: 1,
+        engineReasonRawValue: EngineFailureReason.apfsResizeBlocked.rawValue,
+        summary: notice.summary
+      )
+      let typedDisplay = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.typedHelperError(typedPayload)
+      )
+      XCTAssertEqual(typedDisplay.headline, display.headline)
+      XCTAssertEqual(typedDisplay.plainDetail, display.plainDetail)
+      XCTAssertEqual(typedDisplay.remedy, display.remedy)
+    }
+
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {
       let display = PlainLanguage.failure(
         for: InstallerAssetPreparationError.notInCatalog(

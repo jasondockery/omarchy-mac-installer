@@ -806,6 +806,16 @@
             ? "Update macOS in System Settings → General → Software Update, then open this installer again."
             : "Save the error details and check the verified installation record before trying again. \(engineDiagnosticsLocation)"
         )
+      case .apfsResizeBlocked:
+        return FailureDisplay(
+          headline: "macOS couldn’t shrink its disk to that size",
+          plainDetail:
+            "macOS APFS couldn’t move some files or fixed data out of the space requested for Omarchy (error -69606), even though enough free space appears available. \(diskState)",
+          technicalDetail: technicalDetail,
+          remedy: unchanged
+            ? "Choose Check again and try a smaller size for Omarchy. If you need more space, free up space or remove local APFS snapshots in macOS before trying again. \(engineDiagnosticsLocation)"
+            : "Reopen this installer and try a smaller size for Omarchy. If you need more space, free up space or remove local APFS snapshots in macOS (or run First Aid in macOS Recovery) before trying again. The next attempt checks whether your disk layout is unchanged before continuing; if a partial disk change occurred, use Installation → Remove Omarchy… first. \(engineDiagnosticsLocation)"
+        )
       case .unclassified:
         return FailureDisplay(
           headline: "The installer engine stopped with an error",
