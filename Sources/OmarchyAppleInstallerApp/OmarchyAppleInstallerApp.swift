@@ -26,15 +26,12 @@ private final class InstallerApplicationDelegate: NSObject, NSApplicationDelegat
         return
       }
     #endif
-    do {
-      let lockFile = try InstallerAppInstanceLease.defaultLockFileURL()
-      instanceLease = try InstallerAppInstanceLease.acquire(at: lockFile)
-    } catch {
-      fputs(
-        "\(InstallerProductIdentity.appName) refused a duplicate or unsafe launch: \(error)\n",
-        stderr)
-      NSApplication.shared.terminate(nil)
-    }
+    instanceLease = InstallerLaunchLockHandler.live().acquireOrHandleFailure()
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    instanceLease?.release()
+    instanceLease = nil
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
