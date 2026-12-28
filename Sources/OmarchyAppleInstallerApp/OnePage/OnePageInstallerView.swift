@@ -607,11 +607,7 @@ struct OnePageInstallerView: View {
     guard session.canOpenRemoval && !session.canRetryRecoveryAuthorization else {
       return nil
     }
-    if session.journal.decodedLineCount >= 3
-      && session.journal.checkpoints.isEmpty
-      && session.journal.completion == nil
-      && !session.journal.degraded
-    {
+    if session.journal.isPreCheckpointVerified {
       return
         "If no disk changes were left behind, reopening the installer can verify the disk layout and let you try again. If partial changes remain on disk, choose Installation → Remove Omarchy… first."
     }

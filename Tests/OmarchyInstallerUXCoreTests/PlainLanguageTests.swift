@@ -290,31 +290,63 @@
         diskUnchanged: false,
         summary: EngineFailureReason.apfsResizeBlockedCanonicalSummary
       )
-      let display = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
-      XCTAssertEqual(display.headline, "macOS couldn’t shrink its disk to that size")
-      XCTAssertTrue(display.plainDetail.contains("-69606"))
-      XCTAssertTrue(display.plainDetail.contains("couldn’t move"))
-      XCTAssertFalse(display.plainDetail.contains("No disk changes were made."))
+
+      // 1. Default fail-closed (diskUnchanged == false, preCheckpointVerified == false):
+      //    directs the user to Remove Omarchy before retrying, without suggesting reopening first.
+      let failClosed = PlainLanguage.failure(for: EngineXPCSubmissionError.engineFailed(notice))
+      XCTAssertEqual(failClosed.headline, "macOS couldn’t shrink its disk to that size")
+      XCTAssertTrue(failClosed.plainDetail.contains("-69606"))
+      XCTAssertTrue(failClosed.plainDetail.contains("couldn’t move"))
+      XCTAssertFalse(failClosed.plainDetail.contains("No disk changes were made."))
       XCTAssertTrue(
-        display.plainDetail.contains("couldn’t confirm whether disk changes started"))
-      let remedy = try XCTUnwrap(display.remedy)
-      XCTAssertTrue(remedy.contains("smaller size for Omarchy"))
-      XCTAssertTrue(remedy.contains("snapshots"))
-      XCTAssertTrue(remedy.contains("Installation → Remove Omarchy…"))
-      XCTAssertFalse(display.replanAvailable)
+        failClosed.plainDetail.contains("couldn’t confirm whether disk changes started"))
+      let failClosedRemedy = try XCTUnwrap(failClosed.remedy)
+      XCTAssertTrue(failClosedRemedy.hasPrefix("Save the error details"))
+      XCTAssertTrue(failClosedRemedy.contains("Choose Installation → Remove Omarchy…"))
+      XCTAssertTrue(failClosedRemedy.contains("smaller size for Omarchy"))
+      XCTAssertTrue(failClosedRemedy.contains("snapshots"))
+      XCTAssertFalse(failClosedRemedy.contains("Reopen this installer"))
+      XCTAssertFalse(failClosed.replanAvailable)
 
-      let unchangedDisplay = PlainLanguage.engineFailure(
-        EngineFailureNotice(
-          reason: .apfsResizeBlocked,
-          exitStatus: 1,
-          diskUnchanged: true,
-          summary: notice.summary
-        ),
-        technicalDetail: "detail"
+      // 2. Verified pre-checkpoint journal (diskUnchanged == false, preCheckpointVerified == true):
+      //    aligns with OnePageInstallerView's pre-checkpoint guidance to reopen and verify first.
+      let preCheckpoint = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(notice),
+        preCheckpointVerified: true
       )
-      XCTAssertTrue(unchangedDisplay.plainDetail.contains("No disk changes were made."))
-      XCTAssertTrue(try XCTUnwrap(unchangedDisplay.remedy).contains("smaller size for Omarchy"))
+      XCTAssertEqual(preCheckpoint.headline, failClosed.headline)
+      XCTAssertEqual(preCheckpoint.plainDetail, failClosed.plainDetail)
+      let preCheckpointRemedy = try XCTUnwrap(preCheckpoint.remedy)
+      XCTAssertTrue(
+        preCheckpointRemedy.hasPrefix("Reopen this installer to verify the disk layout"))
+      XCTAssertTrue(preCheckpointRemedy.contains("smaller size for Omarchy"))
+      XCTAssertTrue(preCheckpointRemedy.contains("Installation → Remove Omarchy…"))
+      XCTAssertTrue(preCheckpointRemedy.contains("snapshots"))
+      XCTAssertFalse(preCheckpointRemedy.contains("Save the error details"))
+      XCTAssertFalse(preCheckpoint.replanAvailable)
 
+      // 3. Proven disk-unchanged (diskUnchanged == true): suggests Check again regardless of
+      //    preCheckpointVerified.
+      for preCheckpointFlag in [false, true] {
+        let unchangedDisplay = PlainLanguage.engineFailure(
+          EngineFailureNotice(
+            reason: .apfsResizeBlocked,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: notice.summary
+          ),
+          technicalDetail: "detail",
+          preCheckpointVerified: preCheckpointFlag
+        )
+        XCTAssertTrue(unchangedDisplay.plainDetail.contains("No disk changes were made."))
+        let unchangedRemedy = try XCTUnwrap(unchangedDisplay.remedy)
+        XCTAssertTrue(
+          unchangedRemedy.hasPrefix("Choose Check again and try a smaller size for Omarchy."))
+        XCTAssertFalse(unchangedRemedy.contains("Reopen this installer"))
+        XCTAssertFalse(unchangedRemedy.contains("Installation → Remove Omarchy…"))
+      }
+
+      // TypedHelperErrorPayload forwards preCheckpointVerified identically.
       let typedPayload = TypedHelperErrorPayload(
         category: .engineFailed,
         code: "engine_failed",
@@ -323,12 +355,20 @@
         engineReasonRawValue: EngineFailureReason.apfsResizeBlocked.rawValue,
         summary: notice.summary
       )
-      let typedDisplay = PlainLanguage.failure(
+      let typedFailClosed = PlainLanguage.failure(
         for: EngineXPCSubmissionError.typedHelperError(typedPayload)
       )
-      XCTAssertEqual(typedDisplay.headline, display.headline)
-      XCTAssertEqual(typedDisplay.plainDetail, display.plainDetail)
-      XCTAssertEqual(typedDisplay.remedy, display.remedy)
+      XCTAssertEqual(typedFailClosed.headline, failClosed.headline)
+      XCTAssertEqual(typedFailClosed.plainDetail, failClosed.plainDetail)
+      XCTAssertEqual(typedFailClosed.remedy, failClosed.remedy)
+
+      let typedPreCheckpoint = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.typedHelperError(typedPayload),
+        preCheckpointVerified: true
+      )
+      XCTAssertEqual(typedPreCheckpoint.headline, preCheckpoint.headline)
+      XCTAssertEqual(typedPreCheckpoint.plainDetail, preCheckpoint.plainDetail)
+      XCTAssertEqual(typedPreCheckpoint.remedy, preCheckpoint.remedy)
     }
 
     func testUnsupportedModelNamesTheMacAndTheCatalogFamilies() throws {
