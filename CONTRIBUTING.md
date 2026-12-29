@@ -18,7 +18,7 @@ bash test/all
 ```
 
   On macOS, invoke Homebrew Bash 5 (`/opt/homebrew/bin/bash test/all`) when `/bin/bash` is older.
-- **Swift packages** (macOS 15+, Swift 6.2+):
+- **Swift packages** (macOS 14+, Swift 6.2+):
 
 ```bash
 xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests

@@ -64,7 +64,7 @@ The simplest way is [Homebrew](https://brew.sh):
 brew install omacom/mac/omarchy
 ```
 
-This installs **Omarchy Installer** into `/Applications` and opens it; continue at step 4 below. Homebrew prints a deprecation warning about `postflight`, which is expected. The [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) tap moves to a new installer automatically once the stable catalog offers it, as does the download on [omarchy.org](https://omarchy.org/).
+This installs **Omarchy Installer** into `/Applications` and opens it; continue at step 4 below. Homebrew prints a deprecation warning about `postflight`, which is expected. The [omacom/homebrew-mac](https://github.com/omacom/homebrew-mac) tap moves to a new installer automatically once the stable catalog offers it, as does the download on [omarchy.org](https://omarchy.org/). For macOS 14 Sonoma hosts, `brew install --cask omacom/mac/omarchy` also requires the companion `omacom/homebrew-mac` cask update (`depends_on macos: >= :sonoma`) once a release including macOS 14 support is published; until then, run the installer `.app` or `.pkg` directly without Homebrew's `:sequoia` cask gate.
 
 To install from the disk image instead:
 
