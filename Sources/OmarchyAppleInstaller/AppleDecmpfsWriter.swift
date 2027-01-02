@@ -132,6 +132,13 @@
     public static let resourceForkXattrName = "com.apple.ResourceFork"
     public static let maxInMemoryResourceForkXattrBytes = 16 * 1_024 * 1_024
     public static let maxPBZXChunkBytes = 64 * 1_024 * 1_024
+    internal static let parallelBatchChunkCount = 64
+    private static let maxParallelWorkers = 8
+    private static let minParallelBatchChunkCount = 3
+    private static let lzfseScratchBufferSize: Int = max(
+      compression_encode_scratch_buffer_size(COMPRESSION_LZFSE),
+      1
+    )
 
     /// Encodes the 16-byte little-endian `com.apple.decmpfs` header.
     public static func encodeHeader(type: UInt32, uncompressedSize: UInt64) -> Data {
@@ -171,43 +178,191 @@
       guard !chunk.isEmpty, chunk.count <= chunkSize else {
         throw AppleDecmpfsError.compressionFailed(chunkIndex: chunkIndex)
       }
-      let scratchSize = compression_encode_scratch_buffer_size(COMPRESSION_LZFSE)
-      var scratch = Data(count: max(scratchSize, 1))
-      // Allocate one byte smaller than the uncompressed fallback (chunk.count + 1)
+      let scratch = UnsafeMutableRawPointer.allocate(
+        byteCount: lzfseScratchBufferSize,
+        alignment: 64
+      )
+      defer { scratch.deallocate() }
+      let outputScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: chunk.count)
+      defer { outputScratch.deallocate() }
+      var result = Data()
+      result.reserveCapacity(chunk.count + 1)
+      chunk.withUnsafeBytes { inRaw in
+        guard let src = inRaw.bindMemory(to: UInt8.self).baseAddress else {
+          return
+        }
+        _ = appendEncodedChunkLZFSE(
+          src: src,
+          srcCount: chunk.count,
+          scratch: scratch,
+          outputScratch: outputScratch,
+          to: &result
+        )
+      }
+      return result
+    }
+
+    @discardableResult
+    private static func appendEncodedChunkLZFSE(
+      src: UnsafePointer<UInt8>,
+      srcCount: Int,
+      scratch: UnsafeMutableRawPointer,
+      outputScratch: UnsafeMutablePointer<UInt8>,
+      to destination: inout Data
+    ) -> Int {
+      // Allocate one byte smaller than the uncompressed fallback (srcCount + 1)
       // so any output that fits is guaranteed strictly smaller than 0xFF + chunk
       // and within maxCompressedChunkSize (65,537 bytes).
-      let maxLZFSECapacity = chunk.count
-      var output = Data(count: maxLZFSECapacity)
-      let encodedCount: Int = output.withUnsafeMutableBytes { outRaw in
-        chunk.withUnsafeBytes { inRaw in
-          scratch.withUnsafeMutableBytes { scratchRaw in
-            guard
-              let dst = outRaw.bindMemory(to: UInt8.self).baseAddress,
-              let src = inRaw.bindMemory(to: UInt8.self).baseAddress
-            else {
-              return 0
-            }
-            return compression_encode_buffer(
-              dst,
-              maxLZFSECapacity,
-              src,
-              chunk.count,
-              scratchRaw.baseAddress,
-              COMPRESSION_LZFSE
+      let encodedCount = compression_encode_buffer(
+        outputScratch,
+        srcCount,
+        src,
+        srcCount,
+        scratch,
+        COMPRESSION_LZFSE
+      )
+      if encodedCount > 0,
+        encodedCount <= maxCompressedChunkSize,
+        outputScratch[0] == UInt8(ascii: "b")
+      {
+        destination.append(outputScratch, count: encodedCount)
+        return encodedCount
+      }
+      destination.append(rawUncompressedBlockPrefix)
+      destination.append(src, count: srcCount)
+      return 1 + srcCount
+    }
+
+    private struct SendableReadPointer: @unchecked Sendable {
+      let base: UnsafePointer<UInt8>
+    }
+
+    private struct SendableIntPointer: @unchecked Sendable {
+      let base: UnsafeMutablePointer<Int>
+    }
+
+    private final class LZFSEWorkerSlot: @unchecked Sendable {
+      let scratch: UnsafeMutableRawPointer
+      let output: UnsafeMutablePointer<UInt8>
+      var payload = Data()
+
+      init() {
+        self.scratch = UnsafeMutableRawPointer.allocate(
+          byteCount: AppleDecmpfsWriter.lzfseScratchBufferSize,
+          alignment: 64
+        )
+        self.output = UnsafeMutablePointer<UInt8>.allocate(capacity: AppleDecmpfsWriter.chunkSize)
+      }
+
+      deinit {
+        scratch.deallocate()
+        output.deallocate()
+      }
+    }
+
+    private final class LZFSEBatchEncoder {
+      private let slots: [LZFSEWorkerSlot]
+      private let chunkLengths: UnsafeMutablePointer<Int>
+      private var coalescedPayload = Data()
+
+      init(maxChunks: Int) {
+        let cpuWorkers = max(
+          1,
+          min(
+            AppleDecmpfsWriter.maxParallelWorkers,
+            ProcessInfo.processInfo.activeProcessorCount
+          )
+        )
+        let workerCount =
+          maxChunks < AppleDecmpfsWriter.minParallelBatchChunkCount
+          ? 1
+          : min(maxChunks, cpuWorkers)
+        self.slots = (0..<workerCount).map { _ in LZFSEWorkerSlot() }
+        self.chunkLengths = UnsafeMutablePointer<Int>.allocate(
+          capacity: AppleDecmpfsWriter.parallelBatchChunkCount
+        )
+      }
+
+      deinit {
+        chunkLengths.deallocate()
+      }
+
+      func encodeBatch(
+        inputBase: UnsafePointer<UInt8>,
+        byteCount: Int,
+        onChunkLength: (Int) throws -> Void,
+        onCoalescedPayload: (Data) throws -> Void
+      ) throws {
+        guard byteCount > 0 else { return }
+        let (quot, rem) = byteCount.quotientAndRemainder(dividingBy: AppleDecmpfsWriter.chunkSize)
+        let batchChunkCount = rem == 0 ? quot : quot + 1
+        precondition(batchChunkCount <= AppleDecmpfsWriter.parallelBatchChunkCount)
+
+        let activeWorkers =
+          batchChunkCount < AppleDecmpfsWriter.minParallelBatchChunkCount
+          ? 1
+          : min(batchChunkCount, slots.count)
+
+        if activeWorkers == 1 {
+          let slot = slots[0]
+          slot.payload.removeAll(keepingCapacity: true)
+          for chunkIdx in 0..<batchChunkCount {
+            let byteStart = chunkIdx * AppleDecmpfsWriter.chunkSize
+            let len = min(AppleDecmpfsWriter.chunkSize, byteCount - byteStart)
+            chunkLengths[chunkIdx] = AppleDecmpfsWriter.appendEncodedChunkLZFSE(
+              src: inputBase.advanced(by: byteStart),
+              srcCount: len,
+              scratch: slot.scratch,
+              outputScratch: slot.output,
+              to: &slot.payload
+            )
+          }
+          for chunkIdx in 0..<batchChunkCount {
+            try onChunkLength(chunkLengths[chunkIdx])
+          }
+          try onCoalescedPayload(slot.payload)
+          return
+        }
+
+        let baseChunks = batchChunkCount / activeWorkers
+        let extraChunks = batchChunkCount % activeWorkers
+        let inputRef = SendableReadPointer(base: inputBase)
+        let lengthsRef = SendableIntPointer(base: chunkLengths)
+        let workerSlots = slots
+
+        DispatchQueue.concurrentPerform(iterations: activeWorkers) { workerIndex in
+          let startChunk = workerIndex * baseChunks + min(workerIndex, extraChunks)
+          let count = baseChunks + (workerIndex < extraChunks ? 1 : 0)
+          let endChunk = startChunk + count
+          let slot = workerSlots[workerIndex]
+          slot.payload.removeAll(keepingCapacity: true)
+          for chunkIdx in startChunk..<endChunk {
+            let byteStart = chunkIdx * AppleDecmpfsWriter.chunkSize
+            let len = min(AppleDecmpfsWriter.chunkSize, byteCount - byteStart)
+            lengthsRef.base[chunkIdx] = AppleDecmpfsWriter.appendEncodedChunkLZFSE(
+              src: inputRef.base.advanced(by: byteStart),
+              srcCount: len,
+              scratch: slot.scratch,
+              outputScratch: slot.output,
+              to: &slot.payload
             )
           }
         }
+
+        for chunkIdx in 0..<batchChunkCount {
+          try onChunkLength(chunkLengths[chunkIdx])
+        }
+        coalescedPayload.removeAll(keepingCapacity: true)
+        var totalEncodedBytes = 0
+        for workerIndex in 0..<activeWorkers {
+          totalEncodedBytes += slots[workerIndex].payload.count
+        }
+        coalescedPayload.reserveCapacity(totalEncodedBytes)
+        for workerIndex in 0..<activeWorkers {
+          coalescedPayload.append(slots[workerIndex].payload)
+        }
+        try onCoalescedPayload(coalescedPayload)
       }
-      if encodedCount > 0,
-        encodedCount <= maxCompressedChunkSize,
-        output.first == UInt8(ascii: "b")
-      {
-        return Data(output.prefix(encodedCount))
-      }
-      var fallback = Data(capacity: 1 + chunk.count)
-      fallback.append(rawUncompressedBlockPrefix)
-      fallback.append(chunk)
-      return fallback
     }
 
     /// Builds an Apple APFS CMPF resource fork containing the little-endian
@@ -359,20 +514,65 @@
           chunkCount = 1
         }
       } else {
-        var encodedChunks = [Data]()
         let (quot, rem) = data.count.quotientAndRemainder(dividingBy: chunkSize)
         let totalChunks = rem == 0 ? quot : quot + 1
-        encodedChunks.reserveCapacity(totalChunks)
-        var offset = 0
-        var chunkIndex = 0
-        while offset < data.count {
-          let end = min(offset + chunkSize, data.count)
-          let chunk = data.subdata(in: offset..<end)
-          encodedChunks.append(try encodeChunkLZFSE(chunk, chunkIndex: chunkIndex))
-          offset = end
-          chunkIndex += 1
+        let (tableBytesU64, tableOverflow) = UInt64(totalChunks + 1).multipliedReportingOverflow(
+          by: 4)
+        guard !tableOverflow, tableBytesU64 <= UInt64(UInt32.max) else {
+          throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(UInt64(data.count))
         }
-        let resourceFork = try buildResourceFork(compressedChunks: encodedChunks)
+
+        var cursor = tableBytesU64
+        var offsets = [UInt32]()
+        offsets.reserveCapacity(totalChunks + 1)
+
+        var resourceFork = Data(count: Int(tableBytesU64))
+        let encoder = LZFSEBatchEncoder(maxChunks: totalChunks)
+        let batchBytesLimit = parallelBatchChunkCount * chunkSize
+
+        try data.withUnsafeBytes { raw in
+          guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+            throw AppleDecmpfsError.compressionFailed(chunkIndex: 0)
+          }
+          var offset = 0
+          while offset < data.count {
+            let batchBytes = min(batchBytesLimit, data.count - offset)
+            try encoder.encodeBatch(
+              inputBase: base.advanced(by: offset),
+              byteCount: batchBytes,
+              onChunkLength: { encodedLen in
+                guard cursor <= UInt64(UInt32.max) else {
+                  throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
+                }
+                offsets.append(UInt32(cursor))
+                let (nextCursor, overflow) = cursor.addingReportingOverflow(UInt64(encodedLen))
+                guard !overflow, nextCursor <= UInt64(UInt32.max) else {
+                  throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
+                }
+                cursor = nextCursor
+              },
+              onCoalescedPayload: { payload in
+                resourceFork.append(payload)
+              }
+            )
+            offset += batchBytes
+          }
+        }
+
+        offsets.append(UInt32(cursor))
+        resourceFork.withUnsafeMutableBytes { raw in
+          let dst = raw.bindMemory(to: UInt8.self).baseAddress!
+          for (idx, value) in offsets.enumerated() {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { src in
+              dst.advanced(by: idx * 4).update(
+                from: src.bindMemory(to: UInt8.self).baseAddress!,
+                count: 4
+              )
+            }
+          }
+        }
+
         try writeResourceForkCompressedFile(
           fd: tempFD,
           parentFD: parentFD,
@@ -382,7 +582,7 @@
         )
         storageMode = .resourceForkLZFSE
         compressedBytes = UInt64(resourceFork.count)
-        chunkCount = encodedChunks.count
+        chunkCount = totalChunks
       }
 
       try finalizeTempDescriptor(tempFD, mode: mode)
@@ -555,32 +755,59 @@
       var crcAccumulator = uLong(zlib.crc32(0, nil, 0))
       var totalRead: UInt64 = 0
 
-      for chunkIndex in 0..<numChunks {
-        let remaining = uncompressedSize - totalRead
-        let expectedThisChunk = Int(min(UInt64(chunkSize), remaining))
-        let plainChunk = try readExactChunk(maxBytes: expectedThisChunk, readChunk: readChunk)
-        guard plainChunk.count == expectedThisChunk else {
-          throw AppleDecmpfsError.streamLengthMismatch(
-            expected: uncompressedSize,
-            actual: totalRead + UInt64(plainChunk.count)
+      let encoder = LZFSEBatchEncoder(maxChunks: numChunks)
+      var batchInput = Data()
+      batchInput.reserveCapacity(min(numChunks, parallelBatchChunkCount) * chunkSize)
+
+      var chunkIndex = 0
+      while chunkIndex < numChunks {
+        let batchChunks = min(parallelBatchChunkCount, numChunks - chunkIndex)
+        batchInput.removeAll(keepingCapacity: true)
+        for _ in 0..<batchChunks {
+          let remaining = uncompressedSize - totalRead
+          let expectedThisChunk = Int(min(UInt64(chunkSize), remaining))
+          let got = try appendExactChunk(
+            into: &batchInput,
+            maxBytes: expectedThisChunk,
+            readChunk: readChunk
+          )
+          guard got == expectedThisChunk else {
+            throw AppleDecmpfsError.streamLengthMismatch(
+              expected: uncompressedSize,
+              actual: totalRead + UInt64(got)
+            )
+          }
+          totalRead += UInt64(got)
+        }
+
+        sha256Hasher.update(data: batchInput)
+        sha1Hasher?.update(data: batchInput)
+        crcAccumulator = updateCRC32(crcAccumulator, with: batchInput)
+
+        try batchInput.withUnsafeBytes { raw in
+          guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+            throw AppleDecmpfsError.compressionFailed(chunkIndex: chunkIndex)
+          }
+          try encoder.encodeBatch(
+            inputBase: base,
+            byteCount: batchInput.count,
+            onChunkLength: { encodedLen in
+              guard cursor <= UInt64(UInt32.max) else {
+                throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
+              }
+              offsets.append(UInt32(cursor))
+              let (nextCursor, overflow) = cursor.addingReportingOverflow(UInt64(encodedLen))
+              guard !overflow, nextCursor <= UInt64(UInt32.max) else {
+                throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
+              }
+              cursor = nextCursor
+            },
+            onCoalescedPayload: { payload in
+              try writeAll(fd: rsrcFD, data: payload, operation: "write(rsrc_batch)")
+            }
           )
         }
-        totalRead += UInt64(plainChunk.count)
-        sha256Hasher.update(data: plainChunk)
-        sha1Hasher?.update(data: plainChunk)
-        crcAccumulator = updateCRC32(crcAccumulator, with: plainChunk)
-
-        let encoded = try encodeChunkLZFSE(plainChunk, chunkIndex: chunkIndex)
-        guard cursor <= UInt64(UInt32.max) else {
-          throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
-        }
-        offsets.append(UInt32(cursor))
-        try writeAll(fd: rsrcFD, data: encoded, operation: "write(rsrc_chunk)")
-        let (nextCursor, overflow) = cursor.addingReportingOverflow(UInt64(encoded.count))
-        guard !overflow, nextCursor <= UInt64(UInt32.max) else {
-          throw AppleDecmpfsError.fileTooLargeForResourceForkOffsetTable(cursor)
-        }
-        cursor = nextCursor
+        chunkIndex += batchChunks
       }
 
       // Ensure input stream has reached exact EOF with no trailing bytes.
@@ -1293,18 +1520,29 @@
     ) throws -> Data {
       var collected = Data()
       collected.reserveCapacity(maxBytes)
-      while collected.count < maxBytes {
-        let piece = try readChunk(maxBytes - collected.count)
+      _ = try appendExactChunk(into: &collected, maxBytes: maxBytes, readChunk: readChunk)
+      return collected
+    }
+
+    private static func appendExactChunk(
+      into buffer: inout Data,
+      maxBytes: Int,
+      readChunk: (_ maxBytes: Int) throws -> Data
+    ) throws -> Int {
+      var collected = 0
+      while collected < maxBytes {
+        let piece = try readChunk(maxBytes - collected)
         if piece.isEmpty {
           break
         }
-        guard piece.count <= maxBytes - collected.count else {
+        guard piece.count <= maxBytes - collected else {
           throw AppleDecmpfsError.streamLengthMismatch(
             expected: UInt64(maxBytes),
-            actual: UInt64(collected.count + piece.count)
+            actual: UInt64(collected + piece.count)
           )
         }
-        collected.append(piece)
+        buffer.append(piece)
+        collected += piece.count
       }
       return collected
     }

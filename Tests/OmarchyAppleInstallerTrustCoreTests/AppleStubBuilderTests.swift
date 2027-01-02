@@ -673,6 +673,184 @@
       }
     }
 
+    func testDecmpfsMultiBatchParallelMatchesSingleChunkByteForByte() throws {
+      // > 8 MiB (130 full 64 KiB chunks + 17,321-byte non-64K tail = 131 chunks,
+      // spanning 2 full 4 MiB parallel batches + a 3-chunk tail batch) with mixed
+      // compressible, zero-filled, and incompressible pseudo-random regions.
+      let fullChunks = (AppleDecmpfsWriter.parallelBatchChunkCount * 2) + 2
+      let tailBytes = 17_321
+      let totalBytes = fullChunks * AppleDecmpfsWriter.chunkSize + tailBytes
+      var input = Data(count: totalBytes)
+      input.withUnsafeMutableBytes { raw in
+        let dst = raw.bindMemory(to: UInt8.self).baseAddress!
+        var rng: UInt64 = 0xA5A5_1234_5678_9ABC
+        for chunkIdx in 0..<(fullChunks + 1) {
+          let start = chunkIdx * AppleDecmpfsWriter.chunkSize
+          let len = min(AppleDecmpfsWriter.chunkSize, totalBytes - start)
+          let base = dst.advanced(by: start)
+          switch chunkIdx % 4 {
+          case 0:
+            // Highly compressible structured ASCII pattern
+            let prefix = "Omarchy-MultiBatch-Chunk-\(chunkIdx)-LZFSE-Determinism!\n"
+            let pBytes = Array(prefix.utf8)
+            for i in 0..<len {
+              base[i] = pBytes[i % pBytes.count]
+            }
+          case 1:
+            // Incompressible pseudo-random bytes (triggers 0xFF fallback)
+            for i in 0..<len {
+              rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+              base[i] = UInt8(truncatingIfNeeded: rng >> 56)
+            }
+          case 2:
+            // Zero-filled block
+            memset(base, 0, len)
+          default:
+            // Mixed half-compressible / half-random block
+            let half = len / 2
+            memset(base, 0x5A, half)
+            for i in half..<len {
+              rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+              base[i] = UInt8(truncatingIfNeeded: rng >> 56)
+            }
+          }
+        }
+      }
+
+      // Build reference resource fork + decmpfs header using single-chunk encoding.
+      var referenceChunks = [Data]()
+      referenceChunks.reserveCapacity(fullChunks + 1)
+      var refOffset = 0
+      var refIndex = 0
+      while refOffset < input.count {
+        let end = min(refOffset + AppleDecmpfsWriter.chunkSize, input.count)
+        let slice = input.subdata(in: refOffset..<end)
+        referenceChunks.append(
+          try AppleDecmpfsWriter.encodeChunkLZFSE(slice, chunkIndex: refIndex)
+        )
+        refOffset = end
+        refIndex += 1
+      }
+      let expectedResourceFork = try AppleDecmpfsWriter.buildResourceFork(
+        compressedChunks: referenceChunks
+      )
+      let expectedDecmpfsHeader = AppleDecmpfsWriter.encodeHeader(
+        type: AppleDecmpfsWriter.resourceForkLZFSEType,
+        uncompressedSize: UInt64(input.count)
+      )
+      let expectedSHA = SHA256Digest(hashing: input)
+      let expectedCRC = Self.crc32(input)
+
+      func readRawXattr(url: URL, name: String) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        let size = omarchy_fgetxattr(fd, name, nil, 0, 0, OMARCHY_XATTR_SHOWCOMPRESSION)
+        XCTAssertGreaterThan(size, 0)
+        var out = Data(count: size)
+        let got = out.withUnsafeMutableBytes { raw in
+          omarchy_fgetxattr(fd, name, raw.baseAddress, raw.count, 0, OMARCHY_XATTR_SHOWCOMPRESSION)
+        }
+        XCTAssertEqual(got, size)
+        return out
+      }
+
+      // 1. In-memory writeCompressed
+      let memURL = tempRoot.appendingPathComponent("multibatch-mem.dmg", isDirectory: false)
+      let memReceipt = try AppleDecmpfsWriter.writeCompressed(
+        data: input,
+        to: memURL,
+        mode: 0o644,
+        storagePolicy: .forceResourceFork
+      )
+      XCTAssertEqual(memReceipt.storageMode, .resourceForkLZFSE)
+      XCTAssertEqual(memReceipt.chunkCount, fullChunks + 1)
+      XCTAssertEqual(memReceipt.uncompressedSize, UInt64(input.count))
+      XCTAssertEqual(memReceipt.compressedPayloadBytes, UInt64(expectedResourceFork.count))
+      XCTAssertEqual(memReceipt.sha256, expectedSHA)
+      XCTAssertEqual(memReceipt.crc32, expectedCRC)
+      XCTAssertTrue(memReceipt.readbackVerified)
+      XCTAssertEqual(
+        try readRawXattr(url: memURL, name: AppleDecmpfsWriter.decmpfsXattrName),
+        expectedDecmpfsHeader
+      )
+      XCTAssertEqual(
+        try readRawXattr(url: memURL, name: AppleDecmpfsWriter.resourceForkXattrName),
+        expectedResourceFork
+      )
+      XCTAssertEqual(try Data(contentsOf: memURL), input)
+
+      // 2. Streaming writeCompressedStream with irregular short reads
+      let streamURL = tempRoot.appendingPathComponent("multibatch-stream.dmg", isDirectory: false)
+      var cursor = 0
+      let streamReceipt = try AppleDecmpfsWriter.writeCompressedStream(
+        uncompressedSize: UInt64(input.count),
+        to: streamURL,
+        mode: 0o644,
+        storagePolicy: .forceResourceFork,
+        expectedSHA256: expectedSHA,
+        expectedCRC32: expectedCRC
+      ) { maxBytes in
+        guard cursor < input.count else { return Data() }
+        let take = min(maxBytes, 19_997, input.count - cursor)
+        let slice = input.subdata(in: cursor..<(cursor + take))
+        cursor += take
+        return slice
+      }
+      XCTAssertEqual(streamReceipt.storageMode, .resourceForkLZFSE)
+      XCTAssertEqual(streamReceipt.chunkCount, fullChunks + 1)
+      XCTAssertEqual(streamReceipt.uncompressedSize, UInt64(input.count))
+      XCTAssertEqual(streamReceipt.compressedPayloadBytes, UInt64(expectedResourceFork.count))
+      XCTAssertEqual(streamReceipt.sha256, expectedSHA)
+      XCTAssertEqual(streamReceipt.crc32, expectedCRC)
+      XCTAssertTrue(streamReceipt.readbackVerified)
+      XCTAssertEqual(
+        try readRawXattr(url: streamURL, name: AppleDecmpfsWriter.decmpfsXattrName),
+        expectedDecmpfsHeader
+      )
+      XCTAssertEqual(
+        try readRawXattr(url: streamURL, name: AppleDecmpfsWriter.resourceForkXattrName),
+        expectedResourceFork
+      )
+      XCTAssertEqual(try Data(contentsOf: streamURL), input)
+
+      // 3. Also verify small sequential-batch (2 chunks) and minimal parallel (3 chunks)
+      // payloads match single-chunk encoding byte-for-byte.
+      for smallChunks in [2, 3] {
+        let smallSize = smallChunks * AppleDecmpfsWriter.chunkSize - 1_234
+        let smallData = input.subdata(in: 0..<smallSize)
+        var smallRefChunks = [Data]()
+        var off = 0
+        var idx = 0
+        while off < smallData.count {
+          let end = min(off + AppleDecmpfsWriter.chunkSize, smallData.count)
+          smallRefChunks.append(
+            try AppleDecmpfsWriter.encodeChunkLZFSE(
+              smallData.subdata(in: off..<end),
+              chunkIndex: idx
+            )
+          )
+          off = end
+          idx += 1
+        }
+        let expectedSmallRsrc = try AppleDecmpfsWriter.buildResourceFork(
+          compressedChunks: smallRefChunks
+        )
+        let smallURL = tempRoot.appendingPathComponent(
+          "small-\(smallChunks)chunks.dmg", isDirectory: false)
+        _ = try AppleDecmpfsWriter.writeCompressed(
+          data: smallData,
+          to: smallURL,
+          storagePolicy: .forceResourceFork
+        )
+        XCTAssertEqual(
+          try readRawXattr(url: smallURL, name: AppleDecmpfsWriter.resourceForkXattrName),
+          expectedSmallRsrc
+        )
+        XCTAssertEqual(try Data(contentsOf: smallURL), smallData)
+      }
+    }
+
     func testCShimsXattrFlagsAndAPFSBootableValidation() throws {
       let fileURL = tempRoot.appendingPathComponent("cshim-test.bin", isDirectory: false)
       try Data("shim".utf8).write(to: fileURL)
