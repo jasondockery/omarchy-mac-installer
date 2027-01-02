@@ -851,6 +851,103 @@
       }
     }
 
+    func testDecmpfsStreamBoundedInputBufferAndOTAEndToEnd128KiBBudget() throws {
+      // 1. Verify writeCompressedStream's onInputBufferCountChanged genuinely
+      // observes batchInput accumulation: single-chunk mode caps batchInput at
+      // <= 64 KiB, whereas default parallel batching accumulates up to 4 MiB
+      // (while both emit byte-for-byte identical APFS compressed output).
+      let payload = Data(repeating: 0x6D, count: 5 * 1_024 * 1_024)
+      let expectedSHA = SHA256Digest(hashing: payload)
+      let expectedCRC = Self.crc32(payload)
+
+      let singleChunkURL = tempRoot.appendingPathComponent(
+        "stream-single-chunk-bounded.dmg", isDirectory: false)
+      var singleCursor = 0
+      var singlePeakInputBuffer = 0
+      let singleReceipt = try AppleDecmpfsWriter.writeCompressedStream(
+        uncompressedSize: UInt64(payload.count),
+        to: singleChunkURL,
+        mode: 0o644,
+        storagePolicy: .forceResourceFork,
+        expectedSHA256: expectedSHA,
+        expectedCRC32: expectedCRC,
+        maxBatchChunks: 1,
+        onInputBufferCountChanged: { count in
+          singlePeakInputBuffer = max(singlePeakInputBuffer, count)
+        },
+        readChunk: { maxBytes in
+          guard singleCursor < payload.count else { return Data() }
+          let take = min(maxBytes, 17_389, payload.count - singleCursor)
+          let slice = payload.subdata(in: singleCursor..<(singleCursor + take))
+          singleCursor += take
+          return slice
+        }
+      )
+      XCTAssertEqual(singleReceipt.uncompressedSize, UInt64(payload.count))
+      XCTAssertEqual(singlePeakInputBuffer, AppleDecmpfsWriter.chunkSize)
+      XCTAssertEqual(try Data(contentsOf: singleChunkURL), payload)
+
+      let parallelBatchURL = tempRoot.appendingPathComponent(
+        "stream-parallel-batch-bounded.dmg", isDirectory: false)
+      var parallelCursor = 0
+      var parallelPeakInputBuffer = 0
+      let parallelReceipt = try AppleDecmpfsWriter.writeCompressedStream(
+        uncompressedSize: UInt64(payload.count),
+        to: parallelBatchURL,
+        mode: 0o644,
+        storagePolicy: .forceResourceFork,
+        expectedSHA256: expectedSHA,
+        expectedCRC32: expectedCRC,
+        maxBatchChunks: AppleDecmpfsWriter.parallelBatchChunkCount,
+        onInputBufferCountChanged: { count in
+          parallelPeakInputBuffer = max(parallelPeakInputBuffer, count)
+        },
+        readChunk: { maxBytes in
+          guard parallelCursor < payload.count else { return Data() }
+          let take = min(maxBytes, payload.count - parallelCursor)
+          let slice = payload.subdata(in: parallelCursor..<(parallelCursor + take))
+          parallelCursor += take
+          return slice
+        }
+      )
+      XCTAssertEqual(parallelReceipt.compressedPayloadBytes, singleReceipt.compressedPayloadBytes)
+      XCTAssertEqual(
+        parallelPeakInputBuffer,
+        AppleDecmpfsWriter.parallelBatchChunkCount * AppleDecmpfsWriter.chunkSize
+      )
+      XCTAssertEqual(try Data(contentsOf: parallelBatchURL), payload)
+
+      // 2. Verify OTA BXDIFF50/PBZX streaming keeps combined peak buffered
+      // decoded bytes (PBZX decoder queue + downstream writer batchInput)
+      // strictly <= 128 KiB across a 4 MiB highly compressible PBZX fixture.
+      let otaPlain = Data(repeating: 0x3C, count: 4 * 1_024 * 1_024)
+      let otaStream = try Self.makeBXDIFF50PBZXStream(
+        chunks: [
+          (declaredUncompressed: UInt64(16 * 1_024 * 1_024), plain: otaPlain, xzCompress: true)
+        ],
+        totalUncompressedSize: UInt64(otaPlain.count),
+        sha1: Data(Insecure.SHA1.hash(data: otaPlain))
+      )
+      let otaOut = tempRoot.appendingPathComponent("ota-end-to-end-128k.dmg", isDirectory: false)
+      var otaCursor = 0
+      var otaCombinedPeak = 0
+      let otaReceipt = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(
+        to: otaOut,
+        peakBufferedBytesObserver: { otaCombinedPeak = $0 },
+        readChunk: { maxBytes in
+          guard otaCursor < otaStream.count else { return Data() }
+          let take = min(maxBytes, 4_096, otaStream.count - otaCursor)
+          let slice = otaStream.subdata(in: otaCursor..<(otaCursor + take))
+          otaCursor += take
+          return slice
+        }
+      )
+      XCTAssertEqual(otaReceipt.uncompressedSize, UInt64(otaPlain.count))
+      XCTAssertGreaterThan(otaCombinedPeak, 0)
+      XCTAssertLessThanOrEqual(otaCombinedPeak, 2 * AppleDecmpfsWriter.chunkSize)
+      XCTAssertEqual(try Data(contentsOf: otaOut), otaPlain)
+    }
+
     func testCShimsXattrFlagsAndAPFSBootableValidation() throws {
       let fileURL = tempRoot.appendingPathComponent("cshim-test.bin", isDirectory: false)
       try Data("shim".utf8).write(to: fileURL)

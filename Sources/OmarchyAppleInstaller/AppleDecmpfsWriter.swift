@@ -628,6 +628,33 @@
       expectedSHA1: Data? = nil,
       readChunk: (_ maxBytes: Int) throws -> Data
     ) throws -> AppleDecmpfsWriteReceipt {
+      try writeCompressedStream(
+        uncompressedSize: uncompressedSize,
+        to: destination,
+        mode: mode,
+        storagePolicy: storagePolicy,
+        expectedSHA256: expectedSHA256,
+        expectedCRC32: expectedCRC32,
+        expectedSHA1: expectedSHA1,
+        maxBatchChunks: parallelBatchChunkCount,
+        onInputBufferCountChanged: nil,
+        readChunk: readChunk
+      )
+    }
+
+    @discardableResult
+    internal static func writeCompressedStream(
+      uncompressedSize: UInt64,
+      to destination: URL,
+      mode: mode_t = 0o644,
+      storagePolicy: AppleDecmpfsStoragePolicy = .forceResourceFork,
+      expectedSHA256: SHA256Digest? = nil,
+      expectedCRC32: UInt32? = nil,
+      expectedSHA1: Data? = nil,
+      maxBatchChunks: Int,
+      onInputBufferCountChanged: ((Int) -> Void)? = nil,
+      readChunk: (_ maxBytes: Int) throws -> Data
+    ) throws -> AppleDecmpfsWriteReceipt {
       if uncompressedSize == 0 {
         let trailing = try readChunk(1)
         guard trailing.isEmpty else {
@@ -755,20 +782,23 @@
       var crcAccumulator = uLong(zlib.crc32(0, nil, 0))
       var totalRead: UInt64 = 0
 
-      let encoder = LZFSEBatchEncoder(maxChunks: numChunks)
+      let effectiveBatchChunks = max(1, min(maxBatchChunks, parallelBatchChunkCount))
+      let encoder = LZFSEBatchEncoder(maxChunks: min(numChunks, effectiveBatchChunks))
       var batchInput = Data()
-      batchInput.reserveCapacity(min(numChunks, parallelBatchChunkCount) * chunkSize)
+      batchInput.reserveCapacity(min(numChunks, effectiveBatchChunks) * chunkSize)
 
       var chunkIndex = 0
       while chunkIndex < numChunks {
-        let batchChunks = min(parallelBatchChunkCount, numChunks - chunkIndex)
+        let batchChunks = min(effectiveBatchChunks, numChunks - chunkIndex)
         batchInput.removeAll(keepingCapacity: true)
+        onInputBufferCountChanged?(0)
         for _ in 0..<batchChunks {
           let remaining = uncompressedSize - totalRead
           let expectedThisChunk = Int(min(UInt64(chunkSize), remaining))
           let got = try appendExactChunk(
             into: &batchInput,
             maxBytes: expectedThisChunk,
+            onBufferCountChanged: onInputBufferCountChanged,
             readChunk: readChunk
           )
           guard got == expectedThisChunk else {
@@ -809,6 +839,8 @@
         }
         chunkIndex += batchChunks
       }
+      batchInput.removeAll(keepingCapacity: true)
+      onInputBufferCountChanged?(0)
 
       // Ensure input stream has reached exact EOF with no trailing bytes.
       let trailing = try readChunk(1)
@@ -982,8 +1014,16 @@
       // bounded peak queued output and support for concatenated XZ streams).
       var outputBuffer = Data()
       var outputCursor = 0
+      var writerBufferedBytes = 0
       var peakOutputBufferedBytes = 0
       var totalProduced: UInt64 = 0
+
+      func recordPeakBufferedBytes() {
+        peakOutputBufferedBytes = max(
+          peakOutputBufferedBytes,
+          (outputBuffer.count - outputCursor) + writerBufferedBytes
+        )
+      }
 
       var activeChunkCompressedRemaining: UInt64 = 0
       var activeCompressedSlice = Data()
@@ -1153,8 +1193,7 @@
             }
             totalProduced = newTotal
             outputBuffer.append(raw)
-            peakOutputBufferedBytes = max(
-              peakOutputBufferedBytes, outputBuffer.count - outputCursor)
+            recordPeakBufferedBytes()
           } else {
             if activeCompressedCursor == activeCompressedSlice.count
               && activeChunkCompressedRemaining > 0
@@ -1209,10 +1248,7 @@
               }
               totalProduced = newTotal
               outputBuffer.append(contentsOf: decodeOut[0..<produced])
-              peakOutputBufferedBytes = max(
-                peakOutputBufferedBytes,
-                outputBuffer.count - outputCursor
-              )
+              recordPeakBufferedBytes()
             }
 
             if status == COMPRESSION_STATUS_END {
@@ -1240,20 +1276,26 @@
         to: destination,
         mode: mode,
         storagePolicy: .forceResourceFork,
-        expectedSHA1: expectedSHA1
-      ) { maxBytes in
-        try pumpDecodedBytes(minDesired: maxBytes)
-        let available = outputBuffer.count - outputCursor
-        guard available > 0 else { return Data() }
-        let take = min(maxBytes, available)
-        let slice = outputBuffer.subdata(in: outputCursor..<(outputCursor + take))
-        outputCursor += take
-        if outputCursor == outputBuffer.count {
-          outputBuffer.removeAll(keepingCapacity: true)
-          outputCursor = 0
+        expectedSHA1: expectedSHA1,
+        maxBatchChunks: 1,
+        onInputBufferCountChanged: { bufferedBytes in
+          writerBufferedBytes = bufferedBytes
+          recordPeakBufferedBytes()
+        },
+        readChunk: { maxBytes in
+          try pumpDecodedBytes(minDesired: maxBytes)
+          let available = outputBuffer.count - outputCursor
+          guard available > 0 else { return Data() }
+          let take = min(maxBytes, available)
+          let slice = outputBuffer.subdata(in: outputCursor..<(outputCursor + take))
+          outputCursor += take
+          if outputCursor == outputBuffer.count {
+            outputBuffer.removeAll(keepingCapacity: true)
+            outputCursor = 0
+          }
+          return slice
         }
-        return slice
-      }
+      )
     }
 
     // MARK: - Private Helpers
@@ -1527,6 +1569,7 @@
     private static func appendExactChunk(
       into buffer: inout Data,
       maxBytes: Int,
+      onBufferCountChanged: ((Int) -> Void)? = nil,
       readChunk: (_ maxBytes: Int) throws -> Data
     ) throws -> Int {
       var collected = 0
@@ -1542,6 +1585,7 @@
           )
         }
         buffer.append(piece)
+        onBufferCountChanged?(buffer.count)
         collected += piece.count
       }
       return collected
